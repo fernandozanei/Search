@@ -510,6 +510,16 @@ final class ExtensionProxyTests: XCTestCase {
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["url": address]]))
     }
 
+    /// An extension's proxy is followed only once its user was told about
+    /// it: "proxy" among what they said yes to. One added before Search
+    /// asked has its setting kept and is asked about first.
+    func testAProxyIsFollowedOnlyOnceItWasAllowed() {
+        let before = Installed(id: "a", name: "A", version: "1", enabled: true, fromStore: true, permissions: ["proxy", "site:<all_urls>"])
+        let after = Installed(id: "b", name: "B", version: "1", enabled: true, fromStore: true, permissions: ["proxy", "search:proxy"])
+        XCTAssertFalse(BrowserProxy.allowed(before))
+        XCTAssertTrue(BrowserProxy.allowed(after))
+    }
+
     /// A private tab's sign-in to a proxy is kept apart from an ordinary
     /// tab's.
     func testSignInsAreKeptApartForPrivateTabs() {

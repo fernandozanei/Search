@@ -341,15 +341,48 @@ final class BrowserProxy: ObservableObject {
     @available(macOS 15.4, *)
     static func controller(in owner: Extensions) -> String? {
         owner.installed.last { item in
-            guard item.enabled, let set = Extensions.settings(for: item.id)["proxy.settings"] else { return false }
+            guard item.enabled, Self.allowed(item), let set = Extensions.settings(for: item.id)["proxy.settings"] else { return false }
             return (try? ExtensionProxyRules.read(set)) != nil
         }?.id
+    }
+
+    /// Whether the person who added an extension was told it can send what
+    /// they browse through a proxy: "proxy" was in what they said yes to,
+    /// when it was installed, updated, or asked about since (`askAboutProxy`).
+    /// One added before Search asked has its setting kept, and not followed.
+    nonisolated static func allowed(_ item: Installed) -> Bool {
+        item.permissions.contains("search:proxy")
+    }
+
+    /// Extensions asked this launch, so a no isn't asked again every time
+    /// the extension sets its proxy anew. The next launch asks again.
+    private var askedAboutProxy: Set<String> = []
+
+    /// An extension that holds a proxy setting it was never asked about: one
+    /// added before Search showed the proxy permission. Asked once, and
+    /// followed only on a yes.
+    @available(macOS 15.4, *)
+    private func askAboutProxy(_ owner: Extensions) {
+        let waiting = owner.installed.filter { item in
+            guard item.enabled, !Self.allowed(item), !askedAboutProxy.contains(item.id),
+                  let set = Extensions.settings(for: item.id)["proxy.settings"] else { return false }
+            return (try? ExtensionProxyRules.read(set)) != nil
+        }
+        for item in waiting {
+            askedAboutProxy.insert(item.id)
+            Task { @MainActor [weak owner] in
+                guard let owner, await owner.ask(proxy: item.name, id: item.id) else { return }
+                owner.allowProxy(item.id)
+                BrowserProxy.shared.extensionsChanged(owner)
+            }
+        }
     }
 
     /// Looked at again whenever an extension sets or clears the proxy, is
     /// turned on or off, or removed.
     @available(macOS 15.4, *)
     func extensionsChanged(_ owner: Extensions) {
+        askAboutProxy(owner)
         let holder = Self.controller(in: owner)
         let set = holder.flatMap { Extensions.settings(for: $0)["proxy.settings"] } as? NSObject
         let goes = holder.flatMap { owner.contexts[$0] }.map(Extensions.mayGoPrivate) ?? false
@@ -450,7 +483,7 @@ struct ProxySettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Line("Send everything through a proxy", draft.mode != .system ? note
-                 : proxy.extensionName.map { "Off: \($0) sets the proxy, as an extension can. Turning one on here takes over from it." }
+                 : proxy.extensionName.map { "Off: \($0) sets the proxy, as an extension can. A video call goes around it: WebRTC sends its own traffic over UDP, so a call can still show a site your address. Turning one on here takes over from it." }
                  ?? "Off: Search follows the Mac's own network settings.") {
                 Picker("Proxy", selection: $draft.mode) {
                     ForEach(ProxySettingsValue.Mode.allCases) { Text($0.title).tag($0) }

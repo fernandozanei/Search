@@ -1962,7 +1962,8 @@ final class Extensions: NSObject, ObservableObject {
         ("tabCapture", "Record a tab, when you ask it to"),
         // Chrome counts it as reading and changing everything on every
         // website: whatever isn't encrypted passes through its proxy.
-        ("proxy", "Send everything you browse through a proxy it chooses"),
+        // Video calls are the exception: WebRTC goes around it (Proxy.swift).
+        ("proxy", "Send what you browse through a proxy it chooses (video calls go around it)"),
     ]
 
     /// What an extension wants, in words.
@@ -2005,6 +2006,25 @@ final class Extensions: NSObject, ObservableObject {
                 + (wants.isEmpty ? "It doesn't ask for anything special." : "It will be able to:\n• " + wants.joined(separator: "\n• ")),
             icon: icon, yes: "Add Extension", no: "Cancel", updating: updating
         )
+    }
+
+    /// An extension added before Search asked about the proxy permission,
+    /// holding a proxy setting: followed only once this is answered yes.
+    func ask(proxy name: String, id: String) async -> Bool {
+        await ask(
+            "Let “\(name)” send what you browse through a proxy?",
+            detail: "It set a proxy before Search asked about this. Whoever runs that proxy can see which sites you visit, and anything not encrypted. Video calls go around it: WebRTC sends its own traffic, so a call can still show a site your address.\n\nUntil you allow it, Search doesn't use its proxy.",
+            icon: contexts[id]?.webExtension.icon(for: CGSize(width: 64, height: 64)), yes: "Allow", no: "Don't Allow"
+        )
+    }
+
+    /// The yes to `ask(proxy:)`, kept with what it was allowed.
+    func allowProxy(_ id: String) {
+        guard let index = installed.firstIndex(where: { $0.id == id }),
+              !installed[index].permissions.contains("search:proxy") else { return }
+        installed[index].permissions.append("search:proxy")
+        installed[index].permissions.sort()
+        save()
     }
 
     /// An extension asking, through permissions.request, for one of the
