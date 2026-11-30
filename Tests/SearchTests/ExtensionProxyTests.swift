@@ -91,7 +91,7 @@ final class ExtensionProxyTests: XCTestCase {
         XCTAssertEqual(direct, [.direct])
     }
 
-    func testPACHelpers() {
+    func testPACHelpers() async {
         let script = PACScript("""
         function FindProxyForURL(url, host) {
           return [isPlainHostName(host), dnsDomainIs(host, ".example.com"), shExpMatch(url, "*://*.example.com/*"),
@@ -100,11 +100,15 @@ final class ExtensionProxyTests: XCTestCase {
                   typeof myIpAddress(), weekdayRange("SUN", "SAT"), timeRange(0, 23)].join(",");
         }
         """)
-        XCTAssertEqual(script.findNow(url: "https://a.example.com/x", host: "a.example.com"),
+        let answer = await script.find(url: "https://a.example.com/x", host: "a.example.com")
+        XCTAssertEqual(answer,
                        "false,true,true,false,2,true,false,string,true,true")
-        XCTAssertEqual(script.findNow(url: "http://www/", host: "www")?.prefix(5), "true,")
-        XCTAssertNil(PACScript("not javascript (").findNow(url: "https://a/", host: "a"))
-        XCTAssertNil(PACScript("function FindProxyForURL() { return 1; }").findNow(url: "https://a/", host: "a"))
+        let plain = await script.find(url: "http://www/", host: "www")
+        XCTAssertEqual(plain?.prefix(5), "true,")
+        let broken = await PACScript("not javascript (").find(url: "https://a/", host: "a")
+        XCTAssertNil(broken)
+        let number = await PACScript("function FindProxyForURL() { return 1; }").find(url: "https://a/", host: "a")
+        XCTAssertNil(number)
     }
 
     func testRequestHeads() throws {
@@ -414,24 +418,48 @@ final class ExtensionProxyTests: XCTestCase {
         XCTAssertEqual(asked.all.count, 2)
     }
 
-    /// A script that never returns is stopped, and the context still
-    /// answers the next question.
-    func testALoopingPACScriptIsStopped() throws {
+    /// A script that never returns is stopped by the clock, its process
+    /// with it, and a fresh page answers the next question.
+    func testALoopingPACScriptIsStopped() async throws {
         let script = PACScript("""
             function FindProxyForURL(url, host) {
               if (host === "loop") { while (true) {} }
               return "DIRECT";
             }
             """)
+        let warm = await script.find(url: "https://a/", host: "a")
+        XCTAssertEqual(warm, "DIRECT")
+        let first = await script.process
         let started = Date()
-        XCTAssertNil(script.findNow(url: "https://loop/", host: "loop"))
-        XCTAssertLessThan(Date().timeIntervalSince(started), PACScript.limit + 2)
-        XCTAssertEqual(script.findNow(url: "https://a/", host: "a"), "DIRECT")
+        let looped = await script.find(url: "https://loop/", host: "loop")
+        XCTAssertNil(looped)
+        XCTAssertLessThan(Date().timeIntervalSince(started), PACScript.limit + 0.5)
+        if let first {
+            try await Task.sleep(nanoseconds: 500_000_000)
+            XCTAssertNotEqual(kill(first, 0), 0, "the looping process is gone, not left spinning")
+        }
+        let after = await script.find(url: "https://a/", host: "a")
+        XCTAssertEqual(after, "DIRECT")
+        let second = await script.process
+        XCTAssertNotNil(first)
+        XCTAssertNotEqual(first, second, "the looping page's process was ended")
+    }
+
+    /// One that loops as it loads is given up on for good: it would only
+    /// loop again at every connection.
+    func testAScriptThatLoopsAsItLoadsIsGivenUpOn() async throws {
+        let script = PACScript("while (true) {}\nfunction FindProxyForURL() { return \"DIRECT\"; }")
+        let started = Date()
+        let first = await script.find(url: "https://a/", host: "a")
+        XCTAssertNil(first)
+        let second = await script.find(url: "https://a/", host: "a")
+        XCTAssertNil(second)
+        XCTAssertLessThan(Date().timeIntervalSince(started), PACScript.limit * 2 + 1)
     }
 
     /// A lookup that hangs is given up on at the answer's deadline, however
     /// often the script asks.
-    func testASlowLookupIsGivenUpOn() throws {
+    func testASlowLookupIsGivenUpOn() async throws {
         let script = PACScript("""
             function FindProxyForURL(url, host) {
               for (var i = 0; i < 5; i++) { if (dnsResolve("slow.example")) return "PROXY a:1"; }
@@ -440,8 +468,46 @@ final class ExtensionProxyTests: XCTestCase {
             """)
         script.lookUp = { _ in Thread.sleep(forTimeInterval: 10); return "10.0.0.1" }
         let started = Date()
-        XCTAssertEqual(script.findNow(url: "https://a/", host: "a"), "DIRECT")
+        let answer = await script.find(url: "https://a/", host: "a")
+        XCTAssertEqual(answer, "DIRECT")
         XCTAssertLessThan(Date().timeIntervalSince(started), PACScript.limit + 1)
+    }
+
+    /// dnsResolve still answers, from Search, across the process line.
+    func testALookupIsAnsweredFromSearch() async throws {
+        let script = PACScript("function FindProxyForURL(url, host) { return String(dnsResolve(host)); }")
+        script.lookUp = { $0 == "known.example" ? "10.1.2.3" : nil }
+        let known = await script.find(url: "https://known.example/", host: "known.example")
+        XCTAssertEqual(known, "10.1.2.3")
+        let unknown = await script.find(url: "https://nope.example/", host: "nope.example")
+        XCTAssertEqual(unknown, "null")
+    }
+
+    /// The script runs in a web content process, not in Search, and its page
+    /// can't fetch, frame or navigate anywhere.
+    func testThePACScriptRunsApartAndReachesNothing() async throws {
+        let script = PACScript("""
+            function FindProxyForURL(url, host) {
+              var reached = [];
+              try { var x = new XMLHttpRequest(); x.open("GET", "http://127.0.0.1:9/", false); x.send(); reached.push("xhr"); } catch (e) {}
+              try { if (typeof importScripts === "function") { importScripts("http://127.0.0.1:9/x.js"); reached.push("import"); } } catch (e) {}
+              return reached.length ? "PROXY leaked:1" : "DIRECT; " + location.href;
+            }
+            """)
+        let answer = await script.find(url: "https://a/", host: "a")
+        XCTAssertEqual(answer, "DIRECT; about:blank")
+        let process = await script.process
+        XCTAssertNotNil(process)
+        XCTAssertNotEqual(process, getpid())
+    }
+
+    /// Anything bigger than 1 MB is refused as it is set.
+    func testABigPACScriptIsRefused() {
+        let big = "function FindProxyForURL() { return \"DIRECT\"; }\n" + String(repeating: " ", count: PACScript.largest)
+        XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["data": big]]))
+        XCTAssertNoThrow(try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["data": "function FindProxyForURL() { return \"DIRECT\"; }"]]))
+        let address = "data:application/x-ns-proxy-autoconfig;base64," + String(repeating: "A", count: PACScript.largest * 2)
+        XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["url": address]]))
     }
 
     func testTheSecretIsComparedWhole() {

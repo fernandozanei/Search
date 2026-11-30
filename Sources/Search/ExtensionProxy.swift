@@ -1,5 +1,4 @@
 import Foundation
-import JavaScriptCore
 import Network
 import WebKit
 
@@ -38,6 +37,11 @@ import WebKit
 // proxy only when that extension is let into them, as in Chrome. While the
 // relay isn't listening (at launch, or if it can't), stores are pointed at
 // a port that refuses: a VPN's rules are never gone around.
+//
+// A PAC script is the extension's code, run for every connection, so it
+// runs outside Search, in a web page of its own that can load nothing
+// (PACPage), and is stopped by the clock. A video call is not carried:
+// WebRTC sends its own traffic over UDP, and Settings says so.
 
 /// One way out for a connection, as a PAC result or fixed_servers names it.
 enum ProxyRoute: Equatable {
@@ -141,13 +145,18 @@ struct ExtensionProxyRules: @unchecked Sendable {
         case "pac_script":
             let pac = value["pacScript"] as? [String: Any] ?? [:]
             var data = pac["data"] as? String
-            if data == nil, let address = pac["url"] as? String, address.hasPrefix("data:"),
-               let url = URL(string: address), let bytes = try? Data(contentsOf: url) {
-                data = String(data: bytes, encoding: .utf8)
+            if data == nil, let address = pac["url"] as? String, address.hasPrefix("data:") {
+                // Base64 is a third longer than what it holds: one this
+                // long is too big however it's written.
+                guard address.utf8.count <= PACScript.largest * 2 else { throw Refused(why: PACScript.tooBig) }
+                if let url = URL(string: address), let bytes = try? Data(contentsOf: url) {
+                    data = String(data: bytes, encoding: .utf8)
+                }
             }
             guard let script = data, !script.isEmpty else {
                 throw Refused(why: "Search runs a PAC script given as pacScript.data; one at a web address isn't fetched.")
             }
+            guard script.utf8.count <= PACScript.largest else { throw Refused(why: PACScript.tooBig) }
             return ExtensionProxyRules(kind: .pac(PACScript(script)), mandatory: pac["mandatory"] as? Bool ?? false)
         default:
             throw Refused(why: "Unknown proxy mode.")
@@ -230,98 +239,279 @@ struct ExtensionProxyRules: @unchecked Sendable {
     }
 }
 
-/// A PAC script, run in a JavaScriptCore context of its own on a queue of
-/// its own, with the helpers every PAC script expects. A context is not
-/// shared between threads, and a script can be slow (dnsResolve), so the
-/// relay waits for it without holding anything else up.
+/// A PAC script, run where it can't reach Search: in a web page of its own,
+/// in WebKit's sandboxed web content process, with nothing but the helpers
+/// every PAC script expects. The page has a data store of its own, kept in
+/// memory, so the process is its own too, never a tab's; it may load
+/// nothing and go nowhere. dnsResolve and myIpAddress are asked of Search
+/// through prompt(), which waits as they must, and answered here.
+///
+/// Every step is given `limit` seconds on the clock. A script still running
+/// then (a loop, at the top or in FindProxyForURL) has its process ended,
+/// and the next answer starts a fresh page. WebKit's page is the main
+/// thread's, so the relay hops there and back for each answer.
 final class PACScript: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "search.pac")
-    private var context: JSContext?
-    private var function: JSValue?
-    private let source: String
-    /// How dnsResolve looks a name up; a test puts a slow one in.
-    var lookUp: @Sendable (String) -> String? = { PACScript.resolve($0) }
-    /// When the answer being worked out is due. JavaScriptCore's limit stops
-    /// the script, not a lookup it is waiting on, so dnsResolve gives up at
-    /// this time too: a name that never resolves, asked again and again,
-    /// would otherwise hold the queue as long as a loop.
-    private var deadline = DispatchTime.now()
+    let source: String
+    /// How dnsResolve looks a name up; a test puts a slow one in. Set before
+    /// the first answer is asked for.
+    nonisolated(unsafe) var lookUp: @Sendable (String) -> String? = { PACScript.resolve($0) }
+    @MainActor private var page: PACPage?
+    /// A script whose loading ran out of time: it would only do so again.
+    @MainActor private var hopeless = false
 
     init(_ source: String) {
         self.source = source
     }
 
-    /// FindProxyForURL's answer, or nil when the script fails or answers
-    /// something that isn't a string.
+    /// The longest a script may run for one step, in seconds: loading, or one
+    /// answer, lookups included. One that loops would otherwise hold every
+    /// connection waiting on an answer until the extension is turned off.
+    static let limit = 2.0
+
+    /// The longest script taken, in bytes, as pacScript.data or a data: URL.
+    static let largest = 1_000_000
+    static let tooBig = "A PAC script can be up to 1 MB."
+
+    /// FindProxyForURL's answer, or nil when the script fails, runs out of
+    /// time, or answers something that isn't a string.
+    @MainActor
     func find(url: String, host: String) async -> String? {
-        await withCheckedContinuation { done in
-            queue.async {
-                done.resume(returning: self.run(url: url, host: host))
+        guard !hopeless else { return nil }
+        let page = self.page ?? PACPage(lookUp: lookUp)
+        self.page = page
+        switch await page.answer(source: source, url: url, host: host) {
+        case .answered(let text):
+            return text
+        case .failed:
+            return nil
+        case .stopped(let loading):
+            if self.page === page { self.page = nil }
+            if loading { hopeless = true }
+            return nil
+        }
+    }
+
+    /// The process the page runs in, for tests: nil before the first answer
+    /// and after one was stopped.
+    @MainActor var process: pid_t? { page?.process }
+}
+
+/// The page a PAC script runs in. One step at a time, so each has the whole
+/// limit and dnsResolve knows whose deadline it is.
+@MainActor
+final class PACPage: NSObject, WKUIDelegate, WKNavigationDelegate {
+    enum Outcome { case answered(String), failed, stopped(loading: Bool) }
+
+    private var web: WKWebView?
+    private var loaded = false
+    private var opened: CheckedContinuation<Bool, Never>?
+    private var busy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var due = DispatchTime.now()
+    private let lookUp: @Sendable (String) -> String?
+    /// The page goes after this long without a question, and its process
+    /// with it; the next question makes it again.
+    private var idle: DispatchWorkItem?
+    static let rest = 120.0
+
+    /// No address to load from, no script but the ones given here, nothing
+    /// to fetch, frame or connect to. eval stays, for scripts that use it.
+    static let html = """
+        <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-eval'">
+        """
+
+    /// What the prompts carry: the helpers below are the only callers meant,
+    /// and a script that prompts itself gets no more than they would.
+    static let resolveAsk = "search.pac.dnsResolve", addressAsk = "search.pac.myIpAddress"
+    static let bridge = """
+        function dnsResolve(host) { return prompt("\(resolveAsk)", String(host)); }
+        function myIpAddress() { return prompt("\(addressAsk)", "") || "127.0.0.1"; }
+        """
+
+    init(lookUp: @escaping @Sendable (String) -> String?) {
+        self.lookUp = lookUp
+    }
+
+    var process: pid_t? {
+        guard let web, web.responds(to: NSSelectorFromString("_webProcessIdentifier")),
+              let pid = web.value(forKey: "_webProcessIdentifier") as? Int, pid > 0 else { return nil }
+        return pid_t(pid)
+    }
+
+    func answer(source: String, url: String, host: String) async -> Outcome {
+        if busy { await withCheckedContinuation { waiting.append($0) } } else { busy = true }
+        defer {
+            if waiting.isEmpty { busy = false } else { waiting.removeFirst().resume() }
+            rested()
+        }
+        if !loaded {
+            switch await load(source) {
+            case .failed: return .failed
+            case .stopped: return .stopped(loading: true)
+            case .answered: break
+            }
+        }
+        let outcome = await run { web, done in
+            web.callAsyncJavaScript("return FindProxyForURL(url, host)", arguments: ["url": url, "host": host],
+                                    in: nil, in: .page) { result in
+                done((try? result.get()) as? String)
+            }
+        }
+        if case .stopped = outcome { return .stopped(loading: false) }
+        return outcome
+    }
+
+    /// The page, then the helpers, then the script, each in its own time.
+    private func load(_ source: String) async -> Outcome {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        let web = WKWebView(frame: .zero, configuration: configuration)
+        web.uiDelegate = self
+        web.navigationDelegate = self
+        self.web = web
+        let opened = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+            self.opened = done
+            web.loadHTMLString(Self.html, baseURL: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + PACScript.limit) { [weak self] in self?.open(false) }
+        }
+        guard opened, self.web === web else { stop(); return .stopped(loading: true) }
+        // The script's own last value is no answer: void 0 keeps it from
+        // being one WebKit can't hand back.
+        for code in [PACScript.helpers + "\n" + Self.bridge + "\n;void 0", source + "\n;void 0"] {
+            let outcome = await run { web, done in
+                web.evaluateJavaScript(code) { _, _ in done("") }
+            }
+            if case .stopped = outcome { return outcome }
+        }
+        loaded = true
+        return .answered("")
+    }
+
+    private func open(_ fine: Bool) {
+        opened?.resume(returning: fine)
+        opened = nil
+    }
+
+    /// One piece of work in the page, given `limit` seconds on the clock.
+    private func run(_ work: (WKWebView, @escaping (String?) -> Void) -> Void) async -> Outcome {
+        guard let web else { return .stopped(loading: !loaded) }
+        due = .now() + PACScript.limit
+        return await withCheckedContinuation { (done: CheckedContinuation<Outcome, Never>) in
+            var finished = false
+            work(web) { text in
+                guard !finished else { return }
+                finished = true
+                done.resume(returning: text.map(Outcome.answered) ?? .failed)
+            }
+            DispatchQueue.main.asyncAfter(deadline: due) { [weak self] in
+                guard !finished else { return }
+                finished = true
+                self?.stop()
+                done.resume(returning: .stopped(loading: false))
             }
         }
     }
 
-    /// For tests: the same, without the hop.
-    func findNow(url: String, host: String) -> String? {
-        queue.sync { run(url: url, host: host) }
+    /// Ends the page's process, as the clock, not the script, decides.
+    func stop() {
+        idle?.cancel()
+        guard let web else { return }
+        let pid = process
+        self.web = nil
+        loaded = false
+        web.uiDelegate = nil
+        web.navigationDelegate = nil
+        // WebKit's own way to end it asks the process, which is busy
+        // looping and never hears; a signal it can't ignore is what stops
+        // it. Its data store is the page's own, so the process holds
+        // nothing else: no tab, no other script.
+        if let pid, pid != getpid() { Darwin.kill(pid, SIGKILL) }
+        let ask = NSSelectorFromString("_killWebContentProcess")
+        if web.responds(to: ask) { web.perform(ask) }
     }
 
-    private func run(url: String, host: String) -> String? {
-        deadline = .now() + Self.limit
-        if context == nil { load() }
-        guard let context, let function, !function.isUndefined else { return nil }
-        context.exception = nil
-        let answer = function.call(withArguments: [url, host])
-        guard context.exception == nil, let answer, answer.isString else { return nil }
-        return answer.toString()
-    }
-
-    /// The longest a script may run for one answer, in seconds. One that
-    /// loops would otherwise hold the queue, and with it every connection
-    /// waiting on an answer, until the extension is turned off.
-    static let limit = 2.0
-
-    /// JavaScriptCore's own time limit for a group of contexts: exported,
-    /// though not in its public headers. A script that runs past it is
-    /// stopped as if it had thrown. Without it, a looping script still holds
-    /// only the PAC queue, never the main thread.
-    private typealias SetLimit = @convention(c) (OpaquePointer?, Double, OpaquePointer?, UnsafeMutableRawPointer?) -> Void
-    private static let setLimit: SetLimit? = {
-        let core = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore", RTLD_NOW)
-        return dlsym(core, "JSContextGroupSetExecutionTimeLimit").map { unsafeBitCast($0, to: SetLimit.self) }
-    }()
-
-    private func load() {
-        guard let made = JSContext() else { return }
-        made.name = "PAC"
-        Self.setLimit?(JSContextGetGroup(made.jsGlobalContextRef), Self.limit, nil, nil)
-        let resolve: @convention(block) (String) -> Any = { [weak self] host in (self?.resolveInTime(host)).map { $0 as Any } ?? NSNull() }
-        made.setObject(resolve, forKeyedSubscript: "dnsResolve" as NSString)
-        let mine: @convention(block) () -> String = { PACScript.myAddress() }
-        made.setObject(mine, forKeyedSubscript: "myIpAddress" as NSString)
-        made.evaluateScript(Self.helpers)
-        made.exception = nil
-        made.evaluateScript(source)
-        if made.exception != nil { context = made; function = nil; return }
-        context = made
-        function = made.objectForKeyedSubscript("FindProxyForURL")
-    }
-
-    /// The first IPv4 address a name has, as PAC's dnsResolve answers.
-    /// A lookup that waits no longer than the answer's deadline. One still
-    /// going then is left to finish on its own.
-    private func resolveInTime(_ host: String) -> String? {
-        let due = deadline
-        guard DispatchTime.now() < due else { return nil }
-        final class Found: @unchecked Sendable { var address: String? }
-        let found = Found(), done = DispatchSemaphore(value: 0), lookUp = lookUp
-        DispatchQueue.global().async {
-            found.address = lookUp(host)
-            done.signal()
+    private func rested() {
+        idle?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.busy else { return }
+            self.stop()
         }
-        return done.wait(timeout: due) == .success ? found.address : nil
+        idle = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.rest, execute: item)
     }
 
+    // MARK: going nowhere
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        open(true)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        open(false)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        open(false)
+    }
+
+    /// The blank page it starts on, and nothing after.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(opened != nil && navigationAction.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === web else { return }
+        web = nil
+        loaded = false
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor () -> Void) {
+        completionHandler()
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (Bool) -> Void) {
+        completionHandler(false)
+    }
+
+    /// dnsResolve and myIpAddress. A lookup waits no longer than the step's
+    /// deadline; one still going then is left to finish on its own.
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (String?) -> Void) {
+        switch prompt {
+        case Self.addressAsk:
+            completionHandler(PACScript.myAddress())
+        case Self.resolveAsk:
+            // A little before the step's own deadline, so a script that
+            // gives up on a name can still answer.
+            let due = self.due - 0.25, lookUp = self.lookUp, host = defaultText ?? ""
+            guard DispatchTime.now() < due, !host.isEmpty else { completionHandler(nil); return }
+            final class Once: @unchecked Sendable {
+                private let lock = NSLock()
+                private var said = false
+                func first() -> Bool { lock.withLock { defer { said = true }; return !said } }
+            }
+            let once = Once()
+            let answer: @Sendable (String?) -> Void = { address in
+                guard once.first() else { return }
+                DispatchQueue.main.async { MainActor.assumeIsolated { completionHandler(address) } }
+            }
+            DispatchQueue.global().async { answer(lookUp(host)) }
+            DispatchQueue.global().asyncAfter(deadline: due) { answer(nil) }
+        default:
+            completionHandler(nil)
+        }
+    }
+}
+
+extension PACScript {
     static func resolve(_ host: String) -> String? {
         if ExtensionProxyRules.CIDR.address(host)?.count == 4 { return host }
         var hints = addrinfo(ai_flags: 0, ai_family: AF_INET, ai_socktype: SOCK_STREAM, ai_protocol: 0,
