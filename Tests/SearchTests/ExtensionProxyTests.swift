@@ -510,6 +510,15 @@ final class ExtensionProxyTests: XCTestCase {
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["url": address]]))
     }
 
+    /// A private tab's sign-in to a proxy is kept apart from an ordinary
+    /// tab's.
+    func testSignInsAreKeptApartForPrivateTabs() {
+        XCTAssertNotEqual(ExtensionProxyRelay.signInKey("p.example", 8080, inPrivate: true),
+                          ExtensionProxyRelay.signInKey("p.example", 8080, inPrivate: false))
+        XCTAssertEqual(ExtensionProxyRelay.signInKey("P.example", 8080, inPrivate: false),
+                       ExtensionProxyRelay.signInKey("p.example", 8080, inPrivate: false))
+    }
+
     func testTheSecretIsComparedWhole() {
         XCTAssertTrue(ExtensionProxyRelay.same("abc", "abc"))
         XCTAssertFalse(ExtensionProxyRelay.same("abc", "abd"))

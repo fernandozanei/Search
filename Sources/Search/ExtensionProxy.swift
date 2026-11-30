@@ -873,7 +873,7 @@ final class ExtensionProxyRelay: @unchecked Sendable {
     /// Throws, so the next route is tried, only while nothing has been said
     /// to the client yet.
     private func relayPlain(_ client: NWConnection, head: Head, rest: Data, proxy host: String, port: UInt16) async throws {
-        let key = "\(host):\(port)"
+        let key = Self.signInKey(host, port, inPrivate: head.inPrivate)
         let endpoint = NWEndpoint.hostPort(host: .init(host), port: .init(rawValue: port) ?? 80)
         var connection = NWConnection(to: endpoint, using: .tcp)
         do { try await connection.ready(on: queue) } catch { connection.cancel(); throw error }
@@ -966,6 +966,13 @@ final class ExtensionProxyRelay: @unchecked Sendable {
         return (out.joined(separator: "\r\n") + "\r\n\r\n").data(using: .isoLatin1)
     }
 
+    /// Where a sign-in to a proxy is kept: a private tab's apart from an
+    /// ordinary one's, as Chrome keeps an incognito profile's, so one given
+    /// in a private tab is never sent for an ordinary tab, or the other way.
+    static func signInKey(_ host: String, _ port: UInt16, inPrivate: Bool) -> String {
+        (inPrivate ? "private " : "") + "\(host.lowercased()):\(port)"
+    }
+
     private func credential(_ key: String) -> ProxyCredentials? {
         lock.withLock { credentials[key] }
     }
@@ -979,7 +986,7 @@ final class ExtensionProxyRelay: @unchecked Sendable {
     /// asking after the same request fails again. True when one was given.
     private func signIn(after answer: Data, to host: String, _ port: UInt16, for head: Head, method: String,
                         asked: inout Int) async -> Bool {
-        let key = "\(host):\(port)"
+        let key = Self.signInKey(host, port, inPrivate: head.inPrivate)
         keep(nil, for: key)
         guard asked < 2 else { return false }
         let (scheme, realm) = Self.challenge(answer)
@@ -1012,7 +1019,7 @@ final class ExtensionProxyRelay: @unchecked Sendable {
                 throw error
             }
         case .http(let host, let port):
-            let key = "\(host):\(port)"
+            let key = Self.signInKey(host, port, inPrivate: head.inPrivate)
             var asked = 0
             let target = ProxyRoute.authority(head.host, head.port)
             while true {
